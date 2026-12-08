@@ -19,6 +19,7 @@ from .const import (
     CONF_EV_HOME_ZONE,
     CONF_EV_LOCATION_TRACKER,
     CONF_EV_SOC_SENSOR,
+    CONF_EV_WAKE_BUTTON,
     CONF_GRID_EXPORT_SENSOR,
     CONF_GRID_IMPORT_SENSOR,
     CONF_GRID_LIMIT_ENTITY,
@@ -76,6 +77,9 @@ def _schema() -> vol.Schema:
 def _options_schema() -> vol.Schema:
     return vol.Schema(
         {
+            vol.Optional(CONF_EV_WAKE_BUTTON): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="button")
+            ),
             vol.Optional(CONF_GRID_NEAR_LIMIT_SENSOR): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="binary_sensor")
             ),

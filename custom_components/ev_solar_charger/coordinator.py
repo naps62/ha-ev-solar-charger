@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, time, timedelta
 from typing import Any
@@ -32,6 +33,7 @@ from .const import (
     CONF_EV_HOME_ZONE,
     CONF_EV_LOCATION_TRACKER,
     CONF_EV_SOC_SENSOR,
+    CONF_EV_WAKE_BUTTON,
     CONF_GRID_EXPORT_SENSOR,
     CONF_GRID_IMPORT_SENSOR,
     CONF_GRID_LIMIT_ENTITY,
@@ -45,10 +47,17 @@ from .const import (
     DEFAULT_GRID_RESUME_DELAY_SECONDS,
     DEFAULT_TICK_SECONDS,
     DOMAIN,
+    MAX_RETRY_SKIP_TICKS,
     STALE_SENSOR_THRESHOLD_SECONDS,
+    WAKE_WAIT_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Error text fragments (lower case) from the EV integration.
+_ASLEEP_MARKERS = ("not 'online'", 'not "online"', "not online", "asleep", "offline")
+# A command that fails because the car is already in the requested state is a success.
+_ALREADY_DONE = {("switch", "turn_on"): "is_charging", ("switch", "turn_off"): "not_charging"}
 
 
 class EVSolarChargerCoordinator(DataUpdateCoordinator[Decision | None]):
@@ -64,6 +73,11 @@ class EVSolarChargerCoordinator(DataUpdateCoordinator[Decision | None]):
         self.options = options
         self._last_desired_amps: int | None = None
         self._first_bad_sensor_ts: datetime | None = None
+        # Retry state for failed EV commands (see _apply_decision).
+        self._failed_target: int | None = None
+        self._fail_count = 0
+        self._skip_ticks = 0
+        self._last_call_error = ""
         self.grid_limiter = GridLimiter(
             resume_delay=timedelta(
                 seconds=float(
@@ -211,13 +225,18 @@ class EVSolarChargerCoordinator(DataUpdateCoordinator[Decision | None]):
         service: str,
         entity_id: str,
         data: dict[str, object] | None = None,
+        *,
+        quiet: bool = False,
     ) -> bool:
-        """Call a service, returning False (and logging) on failure instead of raising.
+        """Call a service, returning False on failure instead of raising.
 
-        Service-call failures (e.g. EV API rejecting a redundant turn_on) must
-        not propagate up to the coordinator — they would mark the whole tick
-        as failed and the integration as setup_retry. We keep going and let
-        the next tick (or the user) reconcile.
+        Failures must not propagate: they would mark the whole tick as failed
+        and the integration as setup_retry. Callers use the result to keep the
+        command pending so it is retried on a later tick.
+
+        A switch.turn_on rejected with "is_charging" (or turn_off with
+        "not_charging") means the car is already in the requested state, which
+        counts as success.
         """
         call_data: dict[str, object] = {"entity_id": entity_id}
         if data:
@@ -226,21 +245,63 @@ class EVSolarChargerCoordinator(DataUpdateCoordinator[Decision | None]):
             await self.hass.services.async_call(domain, service, call_data, blocking=True)
             return True
         except Exception as err:
+            marker = _ALREADY_DONE.get((domain, service))
+            if marker and marker in str(err).lower():
+                _LOGGER.debug(
+                    "EV Solar Charger: %s.%s on %s already satisfied: %s",
+                    domain,
+                    service,
+                    entity_id,
+                    err,
+                )
+                return True
+            if not quiet:
+                _LOGGER.warning(
+                    "EV Solar Charger: %s.%s on %s failed: %s",
+                    domain,
+                    service,
+                    entity_id,
+                    err,
+                )
+            self._last_call_error = str(err).lower()
+            return False
+
+    async def _command(
+        self,
+        domain: str,
+        service: str,
+        entity_id: str,
+        data: dict[str, object] | None = None,
+    ) -> bool:
+        """Send one EV command; if the car is asleep, wake it and retry once."""
+        wake_eid = self.options.get(CONF_EV_WAKE_BUTTON)
+        if not wake_eid:
+            return await self._safe_service_call(domain, service, entity_id, data)
+        self._last_call_error = ""
+        if await self._safe_service_call(domain, service, entity_id, data, quiet=True):
+            return True
+        if not any(m in self._last_call_error for m in _ASLEEP_MARKERS):
             _LOGGER.warning(
                 "EV Solar Charger: %s.%s on %s failed: %s",
                 domain,
                 service,
                 entity_id,
-                err,
+                self._last_call_error,
             )
             return False
+        _LOGGER.info("EV Solar Charger: car not online, pressing %s to wake it", wake_eid)
+        await self._safe_service_call("button", "press", wake_eid)
+        await asyncio.sleep(WAKE_WAIT_SECONDS)
+        return await self._safe_service_call(domain, service, entity_id, data)
 
     async def _apply_decision(self, decision: Decision) -> None:
         """Execute the decision's WriteAction against HA.
 
-        Service-call failures are logged but never raised — see _safe_service_call.
-        We still update _last_desired_amps to reflect intent; if the actuator
-        rejected the write, the next tick will retry naturally.
+        Service-call failures are logged but never raised. When a write fails
+        (car asleep, API error) _last_desired_amps is NOT advanced, so the next
+        tick recomputes the same write and retries it. Retries back off by
+        skipping ticks (1, 2, 3 ... up to MAX_RETRY_SKIP_TICKS), and the backoff
+        resets as soon as the desired target changes.
         """
         number_eid = self.entry_data.get(CONF_EV_CHARGE_CURRENT_NUMBER)
         switch_eid = self.entry_data.get(CONF_EV_CHARGE_SWITCH)
@@ -248,14 +309,23 @@ class EVSolarChargerCoordinator(DataUpdateCoordinator[Decision | None]):
         if decision.write_action is WriteAction.NONE:
             return
 
+        if decision.desired_amps != self._failed_target:
+            self._fail_count = 0
+            self._skip_ticks = 0
+        if self._skip_ticks > 0:
+            self._skip_ticks -= 1
+            _LOGGER.debug("EV Solar Charger: backing off a failed command (%s)", decision.reason)
+            return
+
+        ok = True
         if decision.write_action is WriteAction.TURN_OFF and switch_eid:
-            await self._safe_service_call("switch", "turn_off", switch_eid)
+            ok = await self._command("switch", "turn_off", switch_eid)
 
         elif decision.write_action is WriteAction.TURN_ON_AND_SET:
             if switch_eid:
-                await self._safe_service_call("switch", "turn_on", switch_eid)
-            if number_eid and decision.desired_amps is not None:
-                await self._safe_service_call(
+                ok = await self._command("switch", "turn_on", switch_eid)
+            if ok and number_eid and decision.desired_amps is not None:
+                ok = await self._command(
                     "number",
                     "set_value",
                     number_eid,
@@ -267,14 +337,22 @@ class EVSolarChargerCoordinator(DataUpdateCoordinator[Decision | None]):
             and number_eid
             and decision.desired_amps is not None
         ):
-            await self._safe_service_call(
+            ok = await self._command(
                 "number",
                 "set_value",
                 number_eid,
                 data={"value": decision.desired_amps},
             )
 
-        self._last_desired_amps = decision.desired_amps
+        if ok:
+            self._failed_target = None
+            self._fail_count = 0
+            self._skip_ticks = 0
+            self._last_desired_amps = decision.desired_amps
+        else:
+            self._failed_target = decision.desired_amps
+            self._fail_count += 1
+            self._skip_ticks = min(self._fail_count - 1, MAX_RETRY_SKIP_TICKS)
 
     async def _async_update_data(self) -> Decision | None:
         """Periodic tick: build snapshot, compute decision, apply."""

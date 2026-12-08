@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Commands are no longer dropped when the car is asleep.** A failed write (e.g. Tesla Fleet "The vehicle is not 'online'") used to be recorded as done, so a grid-limit pause could never be undone and the car stayed uncharged overnight. Failed writes now stay pending and are retried on later ticks with backoff (1, 2, then 3 ticks skipped, capped), and the backoff resets when the target changes.
+- `switch.turn_on` rejected with `is_charging` (and `turn_off` with `not_charging`) is treated as success.
+
+### Added
+- Optional **wake-up button** in the options flow (e.g. Tesla Fleet `button.<car>_wake_up`). When a command fails because the car is not online, the button is pressed and the command is retried once.
+
 ## [0.2.0] - 2026-11-09
 
 ### Added
