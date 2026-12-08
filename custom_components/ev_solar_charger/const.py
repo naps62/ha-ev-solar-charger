@@ -31,6 +31,9 @@ CONF_GRID_LIMIT_W = "grid_limit_w"
 CONF_GRID_MARGIN_W = "grid_margin_w"
 CONF_GRID_RESUME_DELAY_SECONDS = "grid_resume_delay_seconds"
 
+# Wake-up option: a button entity that wakes the car (e.g. Tesla Fleet wake up)
+CONF_EV_WAKE_BUTTON = "ev_wake_button"
+
 # Defaults
 DEFAULT_VOLTAGE = 230
 DEFAULT_MIN_AMPS = 5
@@ -43,6 +46,10 @@ DEFAULT_TARGET_NIGHT_SOC = 80
 DINNER_AMPS = 6
 DEFAULT_GRID_MARGIN_W = 500
 DEFAULT_GRID_RESUME_DELAY_SECONDS = 300
+
+# Command retry
+WAKE_WAIT_SECONDS = 15  # pause after pressing wake before retrying the command
+MAX_RETRY_SKIP_TICKS = 3  # backoff cap: at most this many ticks skipped between retries
 
 # Safety
 STALE_SENSOR_THRESHOLD_SECONDS = 300  # 5 min

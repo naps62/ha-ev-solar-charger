@@ -24,6 +24,7 @@ from custom_components.ev_solar_charger.const import (
     CONF_EV_CONSUMPTION_SENSOR,
     CONF_EV_LOCATION_TRACKER,
     CONF_EV_SOC_SENSOR,
+    CONF_EV_WAKE_BUTTON,
     CONF_GRID_EXPORT_SENSOR,
     CONF_GRID_IMPORT_SENSOR,
     DEFAULT_TICK_SECONDS,
@@ -350,8 +351,9 @@ async def test_service_call_failure_does_not_crash_tick(hass: HomeAssistant) -> 
         result = await coord._async_update_data()
     assert result is not None
     assert result.sub_mode is SubMode.FORCE_MAX
-    # Service-call failure is logged, not propagated; coordinator still records intent
-    assert coord._last_desired_amps == 14
+    # turn_on rejected with is_charging counts as success, but set_value failed too,
+    # so the write stays pending (not recorded) and is retried next tick.
+    assert coord._last_desired_amps is None
 
 
 @pytest.mark.asyncio
@@ -395,3 +397,135 @@ async def test_kw_power_sensor_converted_to_w(hass: HomeAssistant) -> None:
     assert snapshot.ev_consumption_w == 1000.0
     # leftover = -(0 - 2075) + 1000 = 3075 W → ceil(3075/230) = 14 A (clamped to MAX)
     # The pre-v0.1.3 bug would have given leftover = 2076 W → ceil = 10 A.
+
+
+def _failing_then_ok(fail_times: int, message: str):
+    """Service-call mock: first `fail_times` switch/number calls raise, then succeed."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    state = {"n": 0}
+    calls: list[tuple[str, str]] = []
+
+    async def _call(domain, service, data=None, blocking=False, **kwargs):
+        calls.append((domain, service))
+        if domain == "button":
+            return None
+        state["n"] += 1
+        if state["n"] <= fail_times:
+            raise HomeAssistantError(message)
+        return None
+
+    return AsyncMock(side_effect=_call), calls
+
+
+_ENTRY = {
+    CONF_EV_CHARGE_CURRENT_NUMBER: "number.ev_charge_current",
+    CONF_EV_CHARGE_SWITCH: "switch.ev_charge",
+}
+
+
+def _on_decision(amps: int = 10) -> Decision:
+    return Decision(
+        desired_amps=amps,
+        write_action=WriteAction.TURN_ON_AND_SET,
+        sub_mode=SubMode.SOLAR,
+        reason="test",
+        leftover_w=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_write_is_not_recorded_and_retried(hass: HomeAssistant) -> None:
+    coord = EVSolarChargerCoordinator(hass=hass, entry_data=_ENTRY, options={})
+    mock, calls = _failing_then_ok(1, "The vehicle is not 'online'")
+    with patch("homeassistant.core.ServiceRegistry.async_call", mock):
+        await coord._apply_decision(_on_decision())
+        assert coord._last_desired_amps is None  # still pending
+        await coord._apply_decision(_on_decision())  # next tick: retried
+    assert coord._last_desired_amps == 10
+    assert calls == [
+        ("switch", "turn_on"),
+        ("switch", "turn_on"),
+        ("number", "set_value"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_is_charging_on_turn_on_is_success(hass: HomeAssistant) -> None:
+    coord = EVSolarChargerCoordinator(hass=hass, entry_data=_ENTRY, options={})
+    mock, calls = _failing_then_ok(1, "Command was unsuccessful: is_charging")
+    with patch("homeassistant.core.ServiceRegistry.async_call", mock):
+        await coord._apply_decision(_on_decision())
+    assert coord._last_desired_amps == 10
+    assert calls == [("switch", "turn_on"), ("number", "set_value")]
+
+
+@pytest.mark.asyncio
+async def test_retry_backs_off_between_failures(hass: HomeAssistant) -> None:
+    coord = EVSolarChargerCoordinator(hass=hass, entry_data=_ENTRY, options={})
+    mock, calls = _failing_then_ok(10_000, "The vehicle is not 'online'")
+    with patch("homeassistant.core.ServiceRegistry.async_call", mock):
+        for _ in range(6):
+            await coord._apply_decision(_on_decision())
+    # tick1 fail (skip 0), tick2 fail (skip 1), tick3 skipped, tick4 fail (skip 2),
+    # tick5 and tick6 skipped -> 3 attempts
+    assert len(calls) == 3
+    assert coord._last_desired_amps is None
+
+
+@pytest.mark.asyncio
+async def test_backoff_resets_when_target_changes(hass: HomeAssistant) -> None:
+    coord = EVSolarChargerCoordinator(hass=hass, entry_data=_ENTRY, options={})
+    mock, calls = _failing_then_ok(2, "The vehicle is not 'online'")
+    off = Decision(
+        desired_amps=0,
+        write_action=WriteAction.TURN_OFF,
+        sub_mode=SubMode.NIGHT,
+        reason="stop",
+        leftover_w=None,
+    )
+    with patch("homeassistant.core.ServiceRegistry.async_call", mock):
+        await coord._apply_decision(_on_decision())  # fails
+        await coord._apply_decision(_on_decision())  # fails, now backing off
+        await coord._apply_decision(off)  # new target: no backoff, succeeds
+    assert coord._last_desired_amps == 0
+    assert calls[-1] == ("switch", "turn_off")
+
+
+@pytest.mark.asyncio
+async def test_wakes_car_then_retries_when_asleep(hass: HomeAssistant) -> None:
+    options = {CONF_EV_WAKE_BUTTON: "button.ev_wake_up"}
+    coord = EVSolarChargerCoordinator(hass=hass, entry_data=_ENTRY, options=options)
+    mock, calls = _failing_then_ok(1, "The vehicle is not 'online'")
+    with (
+        patch("homeassistant.core.ServiceRegistry.async_call", mock),
+        patch("custom_components.ev_solar_charger.coordinator.WAKE_WAIT_SECONDS", 0),
+    ):
+        await coord._apply_decision(_on_decision())
+    assert calls == [
+        ("switch", "turn_on"),
+        ("button", "press"),
+        ("switch", "turn_on"),
+        ("number", "set_value"),
+    ]
+    assert coord._last_desired_amps == 10
+
+
+@pytest.mark.asyncio
+async def test_no_wake_for_other_errors(hass: HomeAssistant) -> None:
+    options = {CONF_EV_WAKE_BUTTON: "button.ev_wake_up"}
+    coord = EVSolarChargerCoordinator(hass=hass, entry_data=_ENTRY, options=options)
+    mock, calls = _failing_then_ok(1, "Some other failure")
+    with patch("homeassistant.core.ServiceRegistry.async_call", mock):
+        await coord._apply_decision(_on_decision())
+    assert ("button", "press") not in calls
+    assert coord._last_desired_amps is None
+
+
+@pytest.mark.asyncio
+async def test_no_wake_button_configured_never_presses(hass: HomeAssistant) -> None:
+    coord = EVSolarChargerCoordinator(hass=hass, entry_data=_ENTRY, options={})
+    mock, calls = _failing_then_ok(1, "The vehicle is not 'online'")
+    with patch("homeassistant.core.ServiceRegistry.async_call", mock):
+        await coord._apply_decision(_on_decision())
+    assert ("button", "press") not in calls

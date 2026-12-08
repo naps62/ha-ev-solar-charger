@@ -29,9 +29,10 @@
   "options": {
     "step": {
       "init": {
-        "title": "Grid limit",
+        "title": "Options",
         "description": "Optional. Pause or reduce charging when the house is close to its contracted power. Leave everything empty to turn this off.",
         "data": {
+          "ev_wake_button": "Wake-up button",
           "grid_near_limit_sensor": "Near-limit binary sensor (pause while on)",
           "grid_usage_sensor": "Grid usage power sensor (import, including the EV)",
           "grid_limit_entity": "Contracted power entity",
@@ -40,6 +41,7 @@
           "grid_resume_delay_seconds": "Resume delay (s)"
         },
         "data_description": {
+          "ev_wake_button": "Optional. Pressed when a command fails because the car is asleep, then the command is retried.",
           "grid_near_limit_sensor": "Charging stops while this is on, in every mode including force-max.",
           "grid_usage_sensor": "With a contracted power set, charging is reduced so usage stays under the limit minus the margin, and stops if less than the minimum current fits.",
           "grid_resume_delay_seconds": "How long the limit must stay clear before charging resumes or the cap is raised."
