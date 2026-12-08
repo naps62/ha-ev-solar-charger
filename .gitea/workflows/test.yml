@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install -e ".[dev]"
+      - run: pip install --config-settings editable_mode=compat -e ".[dev]"
       - run: ruff check .
       - run: mypy custom_components/ev_solar_charger
       - run: pytest -v
